@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+# hap - build and deploy MikroTik hAP lite lab profiles over SSH.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+KEY="$ROOT/config/keys/hap_deploy"
+KH="$ROOT/config/known_hosts"
+SECRETS="$ROOT/config/secrets.env"
+MGMT_HOST=10.99.0.1
+BOOT_HOST=192.168.88.1
+
+c_red=$'\e[31m'; c_grn=$'\e[32m'; c_yel=$'\e[33m'; c_bld=$'\e[1m'; c_off=$'\e[0m'
+info() { echo "${c_grn}==>${c_off} $*"; }
+warn() { echo "${c_yel}WARN:${c_off} $*" >&2; }
+die()  { echo "${c_red}ERROR:${c_off} $*" >&2; exit 1; }
+
+SSH_OPTS=(-i "$KEY" -o IdentitiesOnly=yes -o UserKnownHostsFile="$KH"
+          -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -o BatchMode=yes
+          -o PubkeyAcceptedAlgorithms=+ssh-rsa -o HostKeyAlgorithms=+ssh-rsa
+          -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o LogLevel=ERROR)
+
+envval() {  # envval KEY -> value from secrets.env, else common/defaults.env
+  local k=$1 v=""
+  for f in "$ROOT/common/defaults.env" "$SECRETS"; do
+    [[ -f $f ]] || continue
+    local line; line=$(grep -E "^${k}=" "$f" | tail -n1 || true)
+    [[ -n $line ]] && v=${line#*=}
+  done
+  v=${v%\"}; v=${v#\"}; echo "$v"
+}
+
+ADMIN_USER=$(envval ADMIN_USER); ADMIN_USER=${ADMIN_USER:-labadmin}
+T_HOST=${HAP_HOST:-}; T_USER=${HAP_USER:-}
+
+try_login() { ssh "${SSH_OPTS[@]}" "$2@$1" ':put "hap-ok"' 2>/dev/null | tr -d '\r' | grep -q hap-ok; }
+
+resolve_target() {
+  [[ -f $KEY ]] || die "no deploy key yet - run: ./hap bootstrap"
+  if [[ -n $T_HOST && -n $T_USER ]]; then try_login "$T_HOST" "$T_USER" && return 0; die "cannot log in to $T_USER@$T_HOST"; fi
+  local h u
+  for h in ${T_HOST:-$MGMT_HOST $BOOT_HOST}; do
+    for u in ${T_USER:-$ADMIN_USER admin}; do
+      if try_login "$h" "$u"; then T_HOST=$h; T_USER=$u; return 0; fi
+    done
+  done
+  # fallback: IPv4 gone (e.g. failed profile) -> find the router by IPv6 link-local on wired NICs
+  local dev ll
+  for dev in $(ip -br link | awk '$2=="UP" && $1 ~ /^e/ {print $1}'); do
+    local mine; mine=$(ip -6 -br addr show dev "$dev" | grep -oE 'fe80::[0-9a-f:]+' || true)
+    for ll in $(ping -6 -c2 -W1 "ff02::1%$dev" 2>/dev/null | grep -oE 'from fe80::[0-9a-f:]+' | awk '{print $2}' | sort -u); do
+      [[ $ll == "$mine" ]] && continue
+      for u in ${T_USER:-$ADMIN_USER admin}; do
+        if try_login "$ll%$dev" "$u"; then
+          T_HOST="$ll%$dev"; T_USER=$u
+          warn "router found only via IPv6 link-local ($T_HOST) - IPv4 config is missing"
+          return 0
+        fi
+      done
+    done
+  done
+  die "router not reachable with the deploy key (tried ${T_HOST:-$MGMT_HOST $BOOT_HOST} and link-local). Laptop on ether2? Bootstrapped?"
+}
+
+ros() { ssh "${SSH_OPTS[@]}" "$T_USER@$T_HOST" "$*" 2>&1 | tr -d '\r'; }
+
+upload() {  # upload LOCAL REMOTE
+  local h=$T_HOST; [[ $h == *:* ]] && h="[$h]"
+  scp -q "${SSH_OPTS[@]}" "$1" "$T_USER@$h:$2" 2>/dev/null \
+    || scp -q -O "${SSH_OPTS[@]}" "$1" "$T_USER@$h:$2"
+}
+
+remote_check() {  # remote_check FILE -> dry-run import on the router; non-zero on errors
+  local out; out=$(ros "/import file-name=$1 verbose=yes dry-run")
+  if grep -qE '^Script Error|syntax error \(line|^failure|expected end of command|bad command name|input does not match' <<<"$out" \
+     || ! grep -q 'No syntax errors found' <<<"$out"; then
+    echo "${c_red}pre-flight check FAILED:${c_off}" >&2
+    grep -vE '^#line|^ |^[{}]|^/|^add |^set |^:|^#|^$' <<<"$out" \
+      | sed -E 's/(password|key|psk|secret)([a-z-]*)="[^"]*"/\1\2="***"/g' >&2
+    return 1
+  fi
+  info "pre-flight syntax check passed"
+}
+
+profile_desc() { grep -E '^DESCRIPTION=' "$ROOT/profiles/$1/profile.env" 2>/dev/null | cut -d= -f2-; }
+
+confirm() { [[ ${YES:-0} == 1 ]] && return 0; read -r -p "$1 [y/N] " a; [[ $a == y || $a == Y ]]; }
+
+# ------------------------------------------------------------------ commands
+cmd_list() {
+  echo "${c_bld}Profiles:${c_off}"
+  for d in "$ROOT"/profiles/*/; do
+    local p; p=$(basename "$d"); printf "  %-8s %s\n" "$p" "$(profile_desc "$p")"
+  done
+}
+
+cmd_build() {
+  local p=${1:?usage: hap build PROFILE}
+  [[ -f $SECRETS ]] || die "create config/secrets.env first (cp config/secrets.env.example config/secrets.env)"
+  python3 -I "$ROOT/tools/render.py" "$p" -o "$ROOT/build/$p.rsc"
+}
+
+cmd_bootstrap() {
+  local host=${1:-$BOOT_HOST} user=${2:-admin}
+  if [[ ! -f $KEY ]]; then
+    info "generating deploy key $KEY"
+    ssh-keygen -q -t rsa -b 4096 -N "" -C "hap-deploy" -f "$KEY"
+  fi
+  local pw_opts=(-o UserKnownHostsFile="$KH" -o StrictHostKeyChecking=accept-new -o PubkeyAuthentication=no
+                 -o PreferredAuthentications=password,keyboard-interactive -o HostKeyAlgorithms=+ssh-rsa)
+  info "uploading public key to $user@$host (you will be asked for the router password, twice)"
+  scp -q "${pw_opts[@]}" "$KEY.pub" "$user@$host:hap_deploy.pub" 2>/dev/null \
+    || scp -q -O "${pw_opts[@]}" "$KEY.pub" "$user@$host:hap_deploy.pub"
+  ssh "${pw_opts[@]}" "$user@$host" "/user ssh-keys import public-key-file=hap_deploy.pub user=$user"
+  T_HOST=$host; T_USER=$user
+  try_login "$host" "$user" || die "key login still fails"
+  info "key login OK. Router info:"
+  ros '/system resource print' | grep -E 'version|board-name|free-memory|free-hdd|architecture' || true
+  ros '/system routerboard print' | grep -E 'model|current-firmware|upgrade-firmware' || true
+}
+
+cmd_deploy() {
+  local p=${1:?usage: hap deploy PROFILE [--yes] [--no-backup]}; shift
+  local backup=1
+  for a in "$@"; do case $a in --yes|-y) YES=1;; --no-backup) backup=0;; *) die "unknown option $a";; esac; done
+  [[ -d $ROOT/profiles/$p ]] || die "unknown profile $p"
+
+  resolve_target
+  info "router: $T_USER@$T_HOST ($(ros ':put [/system identity get name]'))"
+
+  # Collector laptop = the NIC we reach the router through -> static lease 10.99.0.10
+  if [[ $(envval COLLECTOR_MAC) == auto || -z $(envval COLLECTOR_MAC) ]]; then
+    local dev; dev=$(ip route get "$T_HOST" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p')
+    if [[ -n $dev && -r /sys/class/net/$dev/address ]]; then
+      export COLLECTOR_MAC; COLLECTOR_MAC=$(cat "/sys/class/net/$dev/address")
+      info "collector laptop: $dev $COLLECTOR_MAC -> will get 10.99.0.10"
+    fi
+  fi
+
+  cmd_build "$p"
+  echo
+  echo "${c_bld}Profile:${c_off} $p - $(profile_desc "$p")"
+  echo "${c_yel}This RESETS the router configuration and applies '$p'. Users are kept.${c_off}"
+  confirm "Continue?" || die "aborted"
+
+  [[ $backup == 1 ]] && cmd_backup "pre-$p"
+
+  local prefix=""
+  [[ $(ros ':put [:len [/file find name="flash"]]') == 1* ]] && prefix="flash/"
+  info "uploading profile (${prefix:-root}) ..."
+  upload "$ROOT/build/$p.rsc" "${prefix}hap-profile.rsc"
+  upload "$KEY.pub" "${prefix}hap_deploy.pub"
+  [[ $(ros ":put [:len [/file find name=\"${prefix}hap-profile.rsc\"]]") == 1* ]] || die "upload not found on router"
+  remote_check "${prefix}hap-profile.rsc" || die "not resetting: fix the errors above (router left untouched)"
+
+  local build_id; build_id=$(sed -n "s/^# hAP profile '.*' build \([0-9-]*\).*/\1/p" "$ROOT/build/$p.rsc")
+  info "resetting and applying (router reboots, ~1-2 min) ..."
+  ros "/system script remove [find name=hap-reset]; /system script add name=hap-reset dont-require-permissions=yes source=\"/system reset-configuration no-defaults=yes skip-backup=yes keep-users=yes run-after-reset=${prefix}hap-profile.rsc\"; /system script run hap-reset" >/dev/null || true
+
+  ssh-keygen -q -f "$KH" -R "$MGMT_HOST" >/dev/null 2>&1 || true
+  ssh-keygen -q -f "$KH" -R "$T_HOST"   >/dev/null 2>&1 || true
+  sleep 25
+  T_HOST=$MGMT_HOST; T_USER=$ADMIN_USER
+  local i ok=0
+  for i in $(seq 1 60); do
+    if try_login "$T_HOST" "$T_USER"; then ok=1; break; fi
+    if [[ $i == 12 ]]; then
+      warn "still waiting... your laptop needs an address in 10.99.0.0/24 on the ether2 link."
+      warn "if it kept an old lease: nmcli device reapply <iface>   (or unplug/replug the cable)"
+    fi
+    sleep 4
+  done
+  [[ $ok == 1 ]] || die "router did not come back on $MGMT_HOST as $ADMIN_USER. Try Winbox (MAC) on ether2, or ./hap logs"
+
+  info "router is back, waiting for the profile script to finish ..."
+  for i in $(seq 1 40); do
+    if ros '/log print where message~"applied OK"' | grep -q "build $build_id"; then
+      info "${c_bld}profile '$p' applied OK${c_off} (build $build_id)"
+      ros '/log print where message~"hap:" or topics~"error|critical"' | tail -n 15
+      echo; cmd_status; return 0
+    fi
+    sleep 3
+  done
+  warn "no 'applied OK' marker - the script probably stopped at an error. Relevant log:"
+  ros '/log print where topics~"script|error|critical" or message~"hap:|failed|error"' | tail -n 30
+  return 1
+}
+
+cmd_check() {
+  local p=${1:?usage: hap check PROFILE}
+  cmd_build "$p"
+  resolve_target
+  upload "$ROOT/build/$p.rsc" "hap-check.rsc"
+  local rc=0; remote_check hap-check.rsc || rc=1
+  ros '/file remove [find name="hap-check.rsc"]' >/dev/null || true
+  return $rc
+}
+
+cmd_status() {
+  resolve_target
+  echo "${c_bld}$(ros ':put [/system identity get name]')${c_off}  ($T_USER@$T_HOST)"
+  ros ':do { /system script run hap-info } on-error={ :put "profile=unknown (not deployed by hap)" }'
+  ros '/system resource print' | grep -E 'uptime|version|free-memory|cpu-load|free-hdd' || true
+  echo "${c_bld}addresses:${c_off}"; ros '/ip address print terse' | sed 's/^/  /'
+  echo "${c_bld}scripts (./hap run NAME):${c_off}"
+  ros ':foreach s in=[/system script find where name!="hap-info"] do={ :put ("  " . [/system script get $s name]) }'
+}
+
+cmd_run() {
+  local s=${1:?usage: hap run SCRIPT}
+  resolve_target
+  ros "/system script run \"$s\""
+  ros '/log print' | tail -n 5
+}
+
+cmd_backup() {
+  local label=${1:-manual}
+  resolve_target
+  local dir; dir="$ROOT/backups/$(date +%Y%m%d-%H%M%S)-$label"
+  mkdir -p "$dir"; chmod 700 "$ROOT/backups" "$dir"
+  ros '/export show-sensitive' > "$dir/export.rsc"
+  chmod 600 "$dir/export.rsc"
+  info "backup: ${dir#"$ROOT"/}/export.rsc ($(wc -l < "$dir/export.rsc") lines)"
+}
+
+cmd_logs()  { resolve_target; ros '/log print' | tail -n "${1:-40}"; }
+cmd_cmd()   { resolve_target; ros "$*"; }
+cmd_ssh()   { resolve_target; exec ssh "${SSH_OPTS[@]/BatchMode=yes/BatchMode=no}" -t "$T_USER@$T_HOST"; }
+
+cmd_upgrade() {
+  resolve_target
+  info "checking for RouterOS updates (needs internet on ether1) ..."
+  ros '/system package update check-for-updates once' >/dev/null || true
+  sleep 5
+  ros '/system package update print'
+  confirm "Download and install (router reboots)?" || return 0
+  ros '/system package update install' || true
+  info "after it comes back, run: ./hap firmware"
+}
+
+cmd_firmware() {
+  resolve_target
+  ros '/system routerboard print' | grep -E 'current-firmware|upgrade-firmware'
+  confirm "Upgrade RouterBOOT firmware and reboot?" || return 0
+  ros '/system routerboard upgrade' || true
+  ros '/system reboot' || true
+}
+
+usage() {
+  cat <<EOF
+${c_bld}hap${c_off} - MikroTik hAP lite profile manager
+
+  ./hap list                      profiles available
+  ./hap bootstrap [HOST] [USER]   one-time: install deploy key (default $BOOT_HOST admin)
+  ./hap build PROFILE             render build/PROFILE.rsc only (no router needed)
+  ./hap check PROFILE             dry-run the profile on the router (syntax pre-flight, no changes)
+  ./hap deploy PROFILE [-y] [--no-backup]
+                                  backup, reset config, apply PROFILE, verify
+  ./hap status                    identity, profile, resources, toggle scripts
+  ./hap run SCRIPT                run a toggle script (e.g. demo-hardened, captive-on)
+  ./hap logs [N]                  last N log lines
+  ./hap cmd '<routeros command>'  run one RouterOS command
+  ./hap ssh                       interactive RouterOS console
+  ./hap backup [LABEL]            save /export to backups/
+  ./hap upgrade | firmware        RouterOS package / RouterBOOT upgrade
+
+  env: HAP_HOST, HAP_USER override the target; YES=1 skips confirmations.
+EOF
+}
+
+c=${1:-help}; shift || true
+case $c in
+  list) cmd_list ;; build) cmd_build "$@" ;; bootstrap) cmd_bootstrap "$@" ;;
+  deploy) cmd_deploy "$@" ;; check) cmd_check "$@" ;; status) cmd_status ;; run) cmd_run "$@" ;;
+  backup) cmd_backup "$@" ;; logs) cmd_logs "$@" ;; cmd) cmd_cmd "$@" ;; ssh) cmd_ssh ;;
+  upgrade) cmd_upgrade ;; firmware) cmd_firmware ;;
+  help|-h|--help) usage ;; *) usage; exit 1 ;;
+esac
