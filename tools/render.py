@@ -227,6 +227,12 @@ def main():
     if env.get("NEEDS_WG") == "yes":
         wg = Path(env.get("WG_CONF", "config/wireguard/home.conf"))
         parse_wg(wg if wg.is_absolute() else ROOT / wg, env)
+        if env.get("TRAVEL_ENDPOINT"):
+            ep = env["TRAVEL_ENDPOINT"]
+            host, _, port = ep.rpartition(":") if ep.count(":") == 1 else (ep, "", "")
+            env["WG_ENDPOINT_HOST"] = host or ep
+            if port:
+                env["WG_ENDPOINT_PORT"] = port   # e.g. 192.168.1.252:51820 for testing from home
         if env.get("TRAVEL_DNS"):
             env["WG_DNS"] = env["TRAVEL_DNS"]   # override the conf's DNS= (e.g. home Pi-hole)
 
