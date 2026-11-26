@@ -1,0 +1,8 @@
+config/secrets.env
+config/keys/
+config/known_hosts*
+config/wireguard/*.conf
+build/
+backups/
+__pycache__/
+docs/SESSION-NOTES.md

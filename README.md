@@ -30,7 +30,7 @@ hAP/
 | Profile | ether1 | ether2 | ether3 | ether4 | Wi-Fi (wlan1) |
 |---|---|---|---|---|---|
 | **lab** | WAN | MGMT | LAB targets 10.10.10/24 | ATK attacker 10.20.20/24 | `LAB-hAP` WPA2 → LAB |
-| **travel** | WAN (cable/tether) | LAN | LAN | LAN | `hAP-travel` AP → LAN, **or** station to hotel Wi-Fi (`UPLINK=wifi`) |
+| **travel** | WAN (cable/tether) | LAN | LAN | LAN | `cyberhAP` AP → LAN; optionally also joins hotel Wi-Fi (`$hotel`) |
 | **sensor** | WAN (optional) | MGMT | TAP side A | TAP side B | passive scanner/sniffer, never associates |
 | **demo** | WAN | MGMT | AcmeCorp SRV 10.10.10/24 + USR VLAN 20 (10.20.20/24) | CAFE attacker 10.50.50/24 | `Cafe-Demo-OPEN` + `Demo-WeakPSK` → CAFE |
 | **ctf** | WAN | MGMT (teacher) | challenge VMs 10.10.10/24 | wired students 10.30.30/24 | `CTF-Students` → STU (isolated) |
@@ -75,7 +75,7 @@ cp ~/somewhere/hap-peer.conf config/wireguard/home.conf   # travel only
 
 Variables are merged in this order, later winning: `common/defaults.env` < `profiles/<p>/profile.env` < `config/secrets.env` < environment.
 ```bash
-UPLINK=wifi UPLINK_WIFI_SSID="Hotel Guest" UPLINK_WIFI_PSK="..." ./hap deploy travel
+HOTEL_SSID="Hotel Guest" HOTEL_PSK="..." ./hap deploy travel   # preseed a hotel Wi-Fi
 TX_POWER=11 ./hap deploy lab
 ```
 Template syntax (see `tools/render.py`): `@@VAR@@`, `#@if VAR` / `#@if VAR==x` / `#@else` / `#@endif`.
@@ -101,7 +101,7 @@ Validated on a hAP lite r3 (smips) running RouterOS **7.25.2**, 2026-11-26:
 | demo | deployed; `demo-hardened` / `demo-vulnerable` presets tested |
 | ctf | deployed; DHCP option, SNMP, queue and DNS challenges verified (`dig TXT flag.ctf.lab`) |
 | sensor | deployed; `sensor-scan` tested (scan + rogue matching). Live 802.11 sniffer not tested yet |
-| travel | syntax check only. Test it away from home over a phone tether (WireGuard + Pi-hole DNS) |
+| travel | deployed and verified: tunnel, Pi-hole DNS via tunnel, kill switch, hotel-mode fallback (real hotel join and MikroTik app not tested yet) |
 
 RouterOS 7.25 changes handled: `/ip service available-from=`, `/ip cloud ddns-enabled=yes|auto`,
 `/system logging action remote-log-format=syslog`, bridge `arp-inspection` (used in demo L2 guard), SSIDs max 32 chars.
